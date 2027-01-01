@@ -8,6 +8,7 @@ from homeassistant.components.calendar import CalendarEntity, CalendarEvent
 from homeassistant.const import CONF_NAME
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import TrackStates, async_track_state_change_filtered
 from homeassistant.helpers.storage import Store
@@ -17,6 +18,8 @@ from suntime import Sun
 
 from .const import (
     DOMAIN,
+    MAX_CALENDAR_EVENTS_PER_DAY,
+    MAX_REPEAT_COUNT,
     SCHEDULE_TYPE_INTERVAL,
     START_TIME_DISABLED,
     START_TIME_SUNRISE,
@@ -66,6 +69,17 @@ class OpenSprinklerCalendar(CalendarEntity):
         self._attr_name = f"{name} Schedule"
         self._attr_unique_id = f"{entry.unique_id}_calendar"
         self._event = None
+        self._logged_messages: set[str] = set()
+
+        # Use a debouncer to prevent multiple rapid state changes
+        # from triggering multiple refreshes of the calendar entity.
+        self._refresh_debouncer = Debouncer(
+            coordinator.hass,
+            _LOGGER,
+            cooldown=0.25,
+            immediate=False,
+            function=self._async_trigger_refresh,
+        )
 
     async def async_added_to_hass(self) -> None:
         """Register listeners when added to hass."""
@@ -75,16 +89,19 @@ class OpenSprinklerCalendar(CalendarEntity):
         await self.async_update()
         self.async_write_ha_state()
 
+        # Cancel any pending debounced refresh when the entity unloads/reloads
+        self.async_on_remove(self._refresh_debouncer.async_cancel)
+
         # 1. Fetch all entity entries belonging to this specific configuration entry
         ent_reg = er.async_get(self.hass)
-        opensprinkler_entities = [
+        opensprinkler_entities = {
             entry.entity_id
             for entry in er.async_entries_for_config_entry(
                 ent_reg, self.coordinator.config_entry.entry_id
             )
             # Prevent tracking itself to avoid loops
             if entry.entity_id != self.entity_id
-        ]
+        }
 
         @callback
         def _handle_domain_state_change(
@@ -99,7 +116,7 @@ class OpenSprinklerCalendar(CalendarEntity):
 
             if new_state.state != old_state.state:
                 # Synchronously schedule the async update work on the loop
-                self.hass.async_create_task(self._async_trigger_refresh())
+                self._refresh_debouncer.async_schedule_call()
 
         # 2. Build the TrackStates filter container passing the entity list
         # and register it to the filtered state tracker loop
@@ -138,26 +155,77 @@ class OpenSprinklerCalendar(CalendarEntity):
             start_date, end_date, find_next_run_only
         )
 
+        current_date = datetime(1970, 1, 1)
+        summary_start = datetime(1970, 1, 1)
+        summary_end = datetime(1970, 1, 1)
+        events_today = 0
         for run in predicted_runs:
-            event_start = dt_util.as_utc(run["start_time"])
-            event_end = dt_util.as_utc(run["end_time"])
+            event_start_utc = dt_util.as_utc(run["start_time"])
+            event_end_utc = dt_util.as_utc(run["end_time"])
+            event_start_local = run["start_time"]
 
             # Skip runs outside the requested window requested by the UI view
-            if not (start_date <= event_start <= end_date):
+            if not (start_date <= event_start_utc <= end_date):
                 continue
 
-            events.append(
-                CalendarEvent(
-                    summary=f"{run['station_name']}",
-                    start=event_start,
-                    end=event_end,
-                    description=f"{run['program_name']}",
-                    location=f"{run['duration']}",
+            # Avoid calendar clutter and system stress by showing only first 25 events per day.
+            # Include a summary calendar event to represent the rest.
+            if current_date != event_start_local.date():
+                if events_today > MAX_CALENDAR_EVENTS_PER_DAY:
+                    self._append_summary_event(
+                        events,
+                        summary_start,
+                        summary_end,
+                        events_today - MAX_CALENDAR_EVENTS_PER_DAY,
+                    )
+                current_date = event_start_local.date()
+                events_today = 1
+            else:
+                if events_today == MAX_CALENDAR_EVENTS_PER_DAY:
+                    summary_start = event_start_utc
+                summary_end = event_end_utc
+                events_today += 1
+
+            if events_today <= MAX_CALENDAR_EVENTS_PER_DAY:
+                events.append(
+                    CalendarEvent(
+                        summary=f"{run['station_name']}",
+                        start=event_start_utc,
+                        end=event_end_utc,
+                        description=f"{run['program_name']}",
+                        location=f"{run['duration']}",
+                    )
                 )
+
+        # Get the last one after the loop ends.
+        if events_today > MAX_CALENDAR_EVENTS_PER_DAY:
+            self._append_summary_event(
+                events,
+                summary_start,
+                summary_end,
+                events_today - MAX_CALENDAR_EVENTS_PER_DAY,
             )
 
         events.sort(key=lambda x: x.start)
         return events
+
+    def _append_summary_event(
+        self,
+        events: list[CalendarEvent],
+        event_start: datetime,
+        event_end: datetime,
+        extra_events: int,
+    ) -> None:
+        """Append a summary event in place of excessive number of actual events."""
+        events.append(
+            CalendarEvent(
+                summary=f"+{extra_events} more",
+                start=event_start,
+                end=event_end,
+                description="",
+                location="",
+            )
+        )
 
     async def async_update(self) -> None:
         """Update the entity attributes with next event info."""
@@ -193,8 +261,14 @@ class OpenSprinklerCalendar(CalendarEntity):
                 )
                 calendar_day = end_date
 
+        # If controller is disabled, no future events are shown.
         if not self._controller.enabled:
-            _LOGGER.info("Controller is disabled, no predicted runs will be returned.")
+            info_key = "Controller is disabled"
+            if info_key not in self._logged_messages:
+                _LOGGER.info(
+                    "Controller is disabled, no predicted runs will be returned."
+                )
+                self._logged_messages.add(info_key)
             return runs
 
         # Loop through days in the range (after historical runs, if using) and find any programs that can run.
@@ -215,7 +289,8 @@ class OpenSprinklerCalendar(CalendarEntity):
 
             # Otherwise, keep gathering runs
             calendar_day += timedelta(days=1)
-        return runs
+
+        return sorted(runs, key=lambda r: r["start_time"])
 
     def _build_eligible_programs_list(self, calendar_day: datetime) -> list[dict]:
         """Check each program to see if it or its stations can run on this day."""
@@ -396,13 +471,25 @@ class OpenSprinklerCalendar(CalendarEntity):
                     run_day.replace(hour=start_time.hour, minute=start_time.minute)
                 )
 
-        # Get repeating times
+        # Get repeating times. Protect from leftover corrupt values in API fields from previous fixed start times.
         if program.start_time_type_name == START_TIME_TYPE_REPEATING:
-            for _ in range(program.program_start_repeat_count):
-                start_times.append(
-                    start_times[len(start_times) - 1]
-                    + timedelta(minutes=program.program_start_repeat_interval)
-                )
+            if program.program_start_repeat_count > MAX_REPEAT_COUNT:
+                warning_key = f"{program.name} repeat count"
+                if warning_key not in self._logged_messages:
+                    _LOGGER.warning(
+                        "Program %s has a repeat count of %s, which exceeds the maximum of %s. "
+                        "It is assumed to be corrupt and will not be used by the Calendar entity.",
+                        program.name,
+                        program.program_start_repeat_count,
+                        MAX_REPEAT_COUNT,
+                    )
+                    self._logged_messages.add(warning_key)
+            else:
+                for _ in range(program.program_start_repeat_count):
+                    start_times.append(
+                        start_times[len(start_times) - 1]
+                        + timedelta(minutes=program.program_start_repeat_interval)
+                    )
 
         return start_times
 

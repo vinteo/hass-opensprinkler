@@ -9,7 +9,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import slugify
 
 from . import OpenSprinklerNumber, OpenSprinklerProgramEntity
-from .const import DOMAIN, START_TIME_SUNRISE, START_TIME_SUNSET
+from .const import DOMAIN, MAX_REPEAT_COUNT, START_TIME_SUNRISE, START_TIME_SUNSET
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -417,7 +417,7 @@ class ProgramStartTimeOffsetNumber(
         if offset_type in [START_TIME_SUNRISE, START_TIME_SUNSET]:
             max_value = 240.0
         else:
-            max_value = 1440.0
+            max_value = MAX_REPEAT_COUNT
 
         return max_value
 

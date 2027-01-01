@@ -320,6 +320,9 @@ The following settings/features are not supported at this time:
 - Manual and Run-once programs
 - Program Name Annotations
 
+Also, if runs or repeating runs extend past midnight, the first (or only) day shown in the
+currently selected calendar view will not show any overflowing runs from previous days.
+
 ### Historical Sprinkler Logs and Firmware Updates
 
 Occassionally an update to the OpenSprinkler firmware will delete sprinkler logs from the controller.
