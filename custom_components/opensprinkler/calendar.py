@@ -825,6 +825,7 @@ class OpenSprinklerCalendar(CalendarEntity):
 
         # Sort only the years affected (usually just this year).
         for year_int in range(start_date.year, end_date.year + 1):
-            cached_logs[str(year_int)] = dict(
-                sorted(cached_logs[str(year_int)].items())
-            )
+            if str(year_int) in cached_logs:
+                cached_logs[str(year_int)] = dict(
+                    sorted(cached_logs[str(year_int)].items())
+                )
