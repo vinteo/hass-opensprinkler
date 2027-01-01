@@ -159,7 +159,6 @@ class OpenSprinklerCalendar(CalendarEntity):
         summary_start = datetime(1970, 1, 1)
         summary_end = datetime(1970, 1, 1)
         events_today = 0
-
         for run in predicted_runs:
             event_start_utc = dt_util.as_utc(run["start_time"])
             event_end_utc = dt_util.as_utc(run["end_time"])
@@ -290,7 +289,8 @@ class OpenSprinklerCalendar(CalendarEntity):
 
             # Otherwise, keep gathering runs
             calendar_day += timedelta(days=1)
-        return runs
+
+        return sorted(runs, key=lambda r: r["start_time"])
 
     def _build_eligible_programs_list(self, calendar_day: datetime) -> list[dict]:
         """Check each program to see if it or its stations can run on this day."""
